@@ -125,16 +125,20 @@ See `examples/` directory for working code.
 ## How It Works
 
 ```
-User Query → GPT-4 Parser → YouTube API → Transcript Fetch → GPT-4 Analysis → Timestamp
-              ↓                                                                   ↑
-            Cache ←──────────────────────────────────────────────────────────────┘
+User Query → GPT-4 Parser → YouTube API → Multi-Tier Transcript → GPT-4 Analysis → Timestamp
+              ↓                           (yt-dlp → fallback)                       ↑
+            Cache ←────────────────────────────────────────────────────────────────┘
 ```
 
 1. **Query Parsing**: GPT-4 translates "bike broken" into proper search terms
 2. **Video Search**: YouTube API finds relevant videos with captions
-3. **Transcript Analysis**: Downloads captions, chunks into 30s segments
-4. **Timestamp Detection**: GPT-4 finds where instruction actually starts
-5. **Caching**: Stores results in SQLite (YouTube videos don't change)
+3. **Transcript Fetching**: Multi-tier approach for reliability
+   - **Primary**: yt-dlp (better IP block resistance)
+   - **Fallback**: youtube-transcript-api (lighter weight)
+   - **Optional**: Cookie authentication for cloud servers
+4. **Transcript Analysis**: Chunks into 30s segments with 5s overlap
+5. **Timestamp Detection**: GPT-4 finds where instruction actually starts
+6. **Caching**: Stores results in SQLite (YouTube videos don't change)
 
 ## Examples
 
@@ -162,11 +166,13 @@ youtube-search/
 │   ├── cache.py           # SQLite caching
 │   ├── query_parser.py    # GPT-4 query parsing
 │   ├── video_finder.py    # YouTube API search
+│   ├── transcript_fetcher.py  # Multi-tier transcript fetching
 │   ├── timestamp_analyzer.py  # Transcript analysis
 │   ├── pipeline.py        # End-to-end orchestration
 │   └── cli.py             # Command-line interface
 ├── examples/              # Usage examples
 ├── docs/                  # Design docs
+├── COOKIES_GUIDE.md       # Cookie setup for cloud servers
 └── .env                   # Your API keys (not committed)
 ```
 
