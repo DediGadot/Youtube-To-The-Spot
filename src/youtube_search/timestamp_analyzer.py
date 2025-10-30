@@ -76,7 +76,9 @@ class TimestampAnalyzer:
 
     def analyze(self, video_id: str, user_context: Dict) -> Dict:
         """
-        Analyze video transcript to find instruction start timestamp.
+        Analyze video transcript to find timestamp(s).
+
+        Routes to appropriate strategy based on intent type.
 
         Args:
             video_id: YouTube video ID
@@ -84,7 +86,8 @@ class TimestampAnalyzer:
                 {
                     'action': str,
                     'object': str,
-                    'context_phrases': list[str]
+                    'context_phrases': list[str],
+                    'intent': str  # 'instructional', 'demonstration', or 'showcase'
                 }
 
         Returns:
@@ -92,7 +95,8 @@ class TimestampAnalyzer:
                 'video_id': str,
                 'timestamp': int,
                 'confidence': float,
-                'reason': str
+                'reason': str,
+                'alternative_timestamps': list[int] (optional, for demonstration)
             }
 
         Raises:
@@ -100,6 +104,7 @@ class TimestampAnalyzer:
             LowConfidenceError: Analysis confidence below threshold
         """
         logger.info(f"Analyzing video: {video_id}")
+        intent = user_context.get('intent', 'instructional')
 
         # Get transcript
         try:
@@ -112,12 +117,43 @@ class TimestampAnalyzer:
         segments = self._create_segments(transcript)
         logger.debug(f"Created {len(segments)} segments from transcript")
 
-        # Analyze with LLM
+        # Route to appropriate analysis strategy
+        if intent in ['demonstration', 'showcase']:
+            result = self._analyze_demonstration(segments, user_context)
+        else:
+            result = self._analyze_instructional(segments, user_context)
+
+        result['video_id'] = video_id
+        logger.info(f"Analysis complete: timestamp={result['timestamp']}, confidence={result['confidence']}")
+        return result
+
+    def _analyze_instructional(self, segments: List[Dict], user_context: Dict) -> Dict:
+        """
+        Analyze segments for instructional content (existing strategy).
+
+        Args:
+            segments: List of transcript segments
+            user_context: Parsed query context
+
+        Returns:
+            Analysis result with single timestamp
+
+        Raises:
+            LowConfidenceError: Analysis confidence below threshold
+        """
+        # Analyze with LLM (existing logic)
         try:
             result = self._analyze_with_llm(segments, user_context)
         except Exception as e:
             logger.error(f"LLM analysis failed: {e}")
             raise LowConfidenceError(f"Failed to analyze transcript: {str(e)}")
+
+        # Check if LLM couldn't find a clear instruction start
+        if result.get('timestamp', 0) == -1:
+            logger.warning("No clear instruction found in video")
+            raise LowConfidenceError(
+                f"Couldn't find a clear instruction start: {result.get('reason', 'No instructional content detected')}"
+            )
 
         # Validate confidence
         if result['confidence'] < self.min_confidence:
@@ -126,8 +162,50 @@ class TimestampAnalyzer:
                 f"Analysis confidence {result['confidence']} is below threshold {self.min_confidence}"
             )
 
-        result['video_id'] = video_id
-        logger.info(f"Analysis complete: timestamp={result['timestamp']}, confidence={result['confidence']}")
+        return result
+
+    def _analyze_demonstration(self, segments: List[Dict], user_context: Dict) -> Dict:
+        """
+        Analyze segments for demonstration/showcase content (NEW strategy).
+
+        Finds multiple examples of the skill/action being performed.
+
+        Args:
+            segments: List of transcript segments
+            user_context: Parsed query context
+
+        Returns:
+            Analysis result with primary timestamp and alternatives
+
+        Raises:
+            LowConfidenceError: If no relevant content found
+        """
+        logger.info("Using demonstration analysis strategy")
+
+        try:
+            result = self._analyze_demonstration_with_llm(segments, user_context)
+        except Exception as e:
+            logger.error(f"LLM analysis failed: {e}")
+            raise LowConfidenceError(f"Failed to analyze transcript: {str(e)}")
+
+        # For demonstration, we're more lenient with confidence
+        # and allow timestamp=-1 to pass through (handled by pipeline)
+        if result.get('timestamp', 0) == -1:
+            logger.info("No clear examples found, will return video at start")
+            return {
+                'timestamp': 0,
+                'confidence': 0.3,
+                'reason': 'No clear examples identified, starting from beginning',
+                'alternative_timestamps': []
+            }
+
+        # Lower confidence threshold for demonstration (0.5 instead of 0.7)
+        if result['confidence'] < 0.5:
+            logger.warning(f"Low confidence: {result['confidence']} < 0.5")
+            raise LowConfidenceError(
+                f"Analysis confidence {result['confidence']} is below demonstration threshold 0.5"
+            )
+
         return result
 
     def _get_transcript(self, video_id: str) -> List[Dict]:
@@ -306,6 +384,20 @@ If confidence < {self.min_confidence}, indicate this in your response."""
                 if field not in result:
                     raise ValueError(f"Missing required field: {field}")
 
+            # Handle None timestamp - LLM couldn't find clear instruction
+            if result['timestamp'] is None:
+                logger.info("LLM returned null timestamp - no clear instruction found in transcript")
+                return {
+                    'timestamp': -1,  # Sentinel value indicating "not found"
+                    'confidence': float(result.get('confidence', 0.0)) if result.get('confidence') is not None else 0.0,
+                    'reason': result.get('reason', 'No clear instruction start identified in transcript')
+                }
+
+            # Validate confidence is not None and convert to float
+            if result['confidence'] is None:
+                logger.warning("LLM returned null confidence, defaulting to 0.0")
+                result['confidence'] = 0.0
+
             # Ensure timestamp is int and confidence is float
             result['timestamp'] = int(result['timestamp'])
             result['confidence'] = float(result['confidence'])
@@ -318,6 +410,150 @@ If confidence < {self.min_confidence}, indicate this in your response."""
         except Exception as e:
             logger.error(f"OpenAI API call failed: {e}")
             raise
+
+    def _analyze_demonstration_with_llm(self, segments: List[Dict], user_context: Dict) -> Dict:
+        """
+        Analyze segments with GPT-4-turbo to find demonstration timestamps.
+
+        Uses different prompt strategy for finding examples/showcases.
+
+        Args:
+            segments: List of transcript segments
+            user_context: Parsed query context
+
+        Returns:
+            Analysis result with primary timestamp, alternative timestamps, confidence, reason
+
+        Raises:
+            Exception: If analysis fails
+        """
+        prompt = self._build_demonstration_prompt(segments, user_context)
+
+        try:
+            response = self.client.chat.completions.create(
+                model=self.model,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": "You are a video timestamp analyzer for demonstration content. Always return valid JSON."
+                    },
+                    {
+                        "role": "user",
+                        "content": prompt
+                    }
+                ],
+                temperature=self.temperature,
+                response_format={"type": "json_object"},
+                timeout=self.timeout
+            )
+
+            # Extract and parse JSON
+            content = response.choices[0].message.content
+            result = json.loads(content)
+
+            # Validate required fields
+            required_fields = ['primary_timestamp', 'confidence', 'reason']
+            for field in required_fields:
+                if field not in result:
+                    raise ValueError(f"Missing required field: {field}")
+
+            # Handle None timestamp - LLM couldn't find examples
+            if result['primary_timestamp'] is None:
+                logger.info("LLM returned null timestamp - no clear examples found")
+                return {
+                    'timestamp': -1,
+                    'confidence': float(result.get('confidence', 0.0)) if result.get('confidence') is not None else 0.0,
+                    'reason': result.get('reason', 'No clear examples identified in transcript'),
+                    'alternative_timestamps': []
+                }
+
+            # Validate confidence is not None
+            if result['confidence'] is None:
+                logger.warning("LLM returned null confidence, defaulting to 0.0")
+                result['confidence'] = 0.0
+
+            # Convert timestamps to int
+            primary_ts = int(result['primary_timestamp'])
+            alternative_ts = result.get('alternative_timestamps', [])
+
+            # Ensure alternative timestamps are valid integers
+            clean_alternatives = []
+            for ts in alternative_ts:
+                if ts is not None and ts != primary_ts:
+                    try:
+                        clean_alternatives.append(int(ts))
+                    except (ValueError, TypeError):
+                        logger.warning(f"Invalid alternative timestamp: {ts}")
+
+            return {
+                'timestamp': primary_ts,
+                'confidence': float(result['confidence']),
+                'reason': result['reason'],
+                'alternative_timestamps': clean_alternatives
+            }
+
+        except json.JSONDecodeError as e:
+            logger.error(f"Failed to parse JSON from OpenAI response: {e}")
+            raise Exception(f"Invalid JSON response: {e}")
+        except Exception as e:
+            logger.error(f"OpenAI API call failed: {e}")
+            raise
+
+    def _build_demonstration_prompt(self, segments: List[Dict], user_context: Dict) -> str:
+        """
+        Build prompt for GPT-4-turbo demonstration timestamp analysis.
+
+        Args:
+            segments: List of transcript segments
+            user_context: Parsed query context
+
+        Returns:
+            Formatted prompt string
+        """
+        # Format segments for prompt
+        formatted_segments = []
+        for seg in segments:
+            # Limit text preview to 200 chars
+            text_preview = seg['text'][:200]
+            formatted_segments.append(f"[{seg['start']}s]: {text_preview}")
+
+        segments_text = '\n'.join(formatted_segments)
+
+        action = user_context.get('action', 'unknown')
+        obj = user_context.get('object', 'unknown')
+        context_phrases = ', '.join(user_context.get('context_phrases', []))
+
+        return f"""Analyze this video transcript to find where the skill/action is being DEMONSTRATED.
+
+User wants to see: {action} {obj}
+Specific context: {context_phrases}
+
+Transcript segments:
+{segments_text}
+
+Find timestamps where the skill/action is being performed or shown.
+
+Important rules:
+1. SKIP introductions, channel promos, talking/setup segments
+2. Find where the ACTION happens (not instructions about it)
+3. Look for moments where the skill is being actively demonstrated
+4. Provide the MOST IMPRESSIVE or CLEAREST example as primary_timestamp
+5. Provide up to 3 additional examples as alternative_timestamps
+6. If no clear demonstrations, return null for primary_timestamp
+
+Return JSON:
+{{
+    "primary_timestamp": <seconds as integer or null if none found>,
+    "alternative_timestamps": [<seconds>, <seconds>, <seconds>],
+    "confidence": <0.0 to 1.0>,
+    "reason": "one sentence explaining the primary timestamp"
+}}
+
+Confidence guidelines:
+- 0.9+: Clear, unambiguous demonstration visible
+- 0.7-0.9: Good demonstration but some uncertainty
+- 0.5-0.7: Demonstration likely but not certain
+- <0.5: Very uncertain or no clear demonstration"""
 
 
 if __name__ == "__main__":

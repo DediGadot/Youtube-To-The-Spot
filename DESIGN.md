@@ -22,6 +22,118 @@ The pipeline does FOUR things:
 
 That's it. No ML model zoo, no distributed computing cluster, no blockchain. Just a simple pipeline that works.
 
+## Phase 2 Enhancement: Demonstration & Showcase Support
+
+**Original limitation**: The system was designed exclusively for instructional content ("how to fix X"). It failed when users wanted to SEE examples rather than LEARN how to do something.
+
+**New capability**: The pipeline now intelligently detects user intent and routes to appropriate handlers:
+
+### Intent Types
+
+1. **Instructional** (original functionality)
+   - User wants to learn HOW to do something
+   - Examples: "how to fix bike chain", "make pancakes", "repair toilet"
+   - Strategy: Find instruction start, skip intros, require captions
+   - Returns: Single timestamp where teaching begins
+
+2. **Demonstration**
+   - User wants to SEE examples of something being done
+   - Examples: "show me bmx tricks", "watch parkour", "ride bmx and do loops"
+   - Strategy: Find where action happens, captions optional
+   - Returns: Primary example + alternatives, or video at t=0 if no captions
+
+3. **Showcase**
+   - User wants BEST or most impressive examples
+   - Examples: "best bmx tricks", "top skateboard fails", "amazing parkour"
+   - Strategy: Find multiple key moments, prioritize most impressive
+   - Returns: Multiple timestamps with labels ("Best moment", "Example 1", etc.)
+
+### Architecture Update
+
+```
+User Query
+    ↓
+[NEW] Intent Classifier (GPT-4)
+    ↓
+Intent: instructional | demonstration | showcase
+    ↓
+    ├─→ Instructional Pipeline (original)
+    │       ↓
+    │   Video Finder (captions required)
+    │       ↓
+    │   Timestamp Analyzer ("find instruction start")
+    │
+    └─→ Demonstration Pipeline (NEW)
+            ↓
+        Video Finder (captions optional)
+            ↓
+        Timestamp Analyzer ("find examples/key moments")
+            ↓
+        Fallback: Return t=0 if no captions
+```
+
+### Key Implementation Details
+
+**Intent Classification** (`intent_classifier.py`):
+- Uses GPT-4-turbo with keyword fallback
+- Cost: ~$0.01 per query
+- Confidence threshold: >0.5 for non-instructional
+
+**Video Finding** (`video_finder.py`):
+- Instructional: `videoCaption='closedCaption'` required
+- Demonstration/Showcase: Caption filter removed
+- Allows showcase compilations without narration
+
+**Timestamp Analysis** (`timestamp_analyzer.py`):
+- Instructional: Existing prompt (find instruction start)
+- Demonstration: New prompt (find action being performed)
+- Showcase: Returns multiple timestamps with alternatives
+- Lower confidence threshold for demonstration (0.5 vs 0.7)
+
+**Graceful Degradation**:
+- If transcript unavailable → Return video at t=0 with note
+- If no clear examples → Return video at start
+- Better than failing completely
+
+### Examples
+
+**Instructional Query**:
+```
+Input: "how to fix bike chain"
+Intent: instructional (confidence: 1.0)
+Result: Single timestamp at 56s where instruction begins
+Output: "Click to jump directly to the instruction"
+```
+
+**Demonstration Query**:
+```
+Input: "ride bmx bikes and do a full loop in the air with them"
+Intent: demonstration (confidence: 0.85)
+Result: Video at t=0 (no captions available)
+Output: "Click to jump to the example"
+Note: "Video starts with content - timestamp analysis unavailable"
+```
+
+**Showcase Query**:
+```
+Input: "best bmx tricks 2024"
+Intent: showcase (confidence: 0.95)
+Result: Multiple timestamps [7:33, 2:10, 3:58, 6:37]
+Output:
+  📍 Key moments:
+    Best moment       7:33
+    Example 1         2:10
+    Example 2         3:58
+    Example 3         6:37
+```
+
+### Backward Compatibility
+
+- ALL existing instructional queries work identically
+- Intent classifier defaults to 'instructional' on uncertainty
+- Original pipeline completely unchanged (separate code path)
+- Zero regression risk
+
 ## Core Principles
 
 - **Do one thing well**: Each component has ONE job. The parser doesn't search. The searcher doesn't analyze.

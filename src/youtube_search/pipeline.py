@@ -27,9 +27,10 @@ Expected output:
     }
 """
 
-from typing import Dict
+from typing import Dict, List
 from loguru import logger
 from youtube_search.cache import VideoCache
+from youtube_search.intent_classifier import IntentClassifier
 from youtube_search.query_parser import QueryParser, QueryParseError
 from youtube_search.video_finder import VideoFinder, VideoNotFoundError, QuotaExceededError
 from youtube_search.timestamp_analyzer import TimestampAnalyzer, TranscriptUnavailableError, LowConfidenceError
@@ -77,47 +78,192 @@ def process_request(user_input: str) -> Dict:
     logger.info("Cache miss - proceeding with full pipeline")
 
     try:
-        # 2. Parse query
-        parser = QueryParser()
-        query_data = parser.parse(user_input)
-        logger.info(f"Parsed query: action='{query_data['action']}', object='{query_data['object']}'")
+        # 2. Classify intent
+        classifier = IntentClassifier()
+        intent_result = classifier.classify(user_input)
+        intent = intent_result['intent']
+        logger.info(f"Classified intent: {intent} (confidence: {intent_result['confidence']:.2f})")
 
-        # 3. Find videos
-        finder = VideoFinder()
-        videos = finder.find_videos(query_data['search_queries'])
-        logger.info(f"Found {len(videos)} videos")
-
-        if not videos:
-            raise VideoNotFoundError("No videos found matching the query")
-
-        # 4. Analyze first video only (MVP scope)
-        analyzer = TimestampAnalyzer()
-        video = videos[0]
-        logger.info(f"Analyzing video: {video['title'][:50]}")
-
-        analysis = analyzer.analyze(video['id'], query_data)
-        logger.info(f"Analysis complete: timestamp={analysis['timestamp']}, confidence={analysis['confidence']}")
-
-        # 5. Build result
-        result = {
-            'video_url': f"https://youtube.com/watch?v={video['id']}&t={analysis['timestamp']}",
-            'video_id': video['id'],
-            'timestamp': analysis['timestamp'],
-            'confidence': analysis['confidence'],
-            'title': video['title'],
-            'channel': video['channel_name'],
-            'cached': False
-        }
-
-        # 6. Cache the result
-        cache.cache_result(user_input, query_data, result)
-        logger.info("Result cached successfully")
+        # 3. Route to appropriate handler
+        if intent in ['demonstration', 'showcase']:
+            result = _process_demonstration_request(user_input, intent, cache)
+        else:
+            # Default to instructional pipeline (existing behavior)
+            result = _process_instructional_request(user_input, cache)
 
         return result
 
     finally:
         # Always close cache connection
         cache.close()
+
+
+def _process_instructional_request(user_input: str, cache: VideoCache) -> Dict:
+    """
+    Process instructional queries (existing pipeline).
+
+    This is the original pipeline for "how to" queries.
+
+    Args:
+        user_input: User query string
+        cache: VideoCache instance
+
+    Returns:
+        Result dictionary with video_url, timestamp, etc.
+
+    Raises:
+        QueryParseError, VideoNotFoundError, TranscriptUnavailableError, LowConfidenceError
+    """
+    logger.info("Processing as instructional query")
+
+    # 1. Parse query
+    parser = QueryParser()
+    query_data = parser.parse(user_input)
+    query_data['intent'] = 'instructional'  # Add intent to query_data
+    logger.info(f"Parsed query: action='{query_data['action']}', object='{query_data['object']}'")
+
+    # 2. Find videos (require captions for instructional)
+    finder = VideoFinder()
+    videos = finder.find_videos(query_data['search_queries'], intent='instructional')
+    logger.info(f"Found {len(videos)} videos")
+
+    if not videos:
+        raise VideoNotFoundError("No videos found matching the query")
+
+    # 3. Analyze first video only (MVP scope)
+    analyzer = TimestampAnalyzer()
+    video = videos[0]
+    logger.info(f"Analyzing video: {video['title'][:50]}")
+
+    analysis = analyzer.analyze(video['id'], query_data)
+    logger.info(f"Analysis complete: timestamp={analysis['timestamp']}, confidence={analysis['confidence']}")
+
+    # 4. Build result
+    result = {
+        'video_url': f"https://youtube.com/watch?v={video['id']}&t={analysis['timestamp']}",
+        'video_id': video['id'],
+        'timestamp': analysis['timestamp'],
+        'confidence': analysis['confidence'],
+        'title': video['title'],
+        'channel': video['channel_name'],
+        'intent': 'instructional',
+        'cached': False
+    }
+
+    # 5. Cache the result
+    cache.cache_result(user_input, query_data, result)
+    logger.info("Result cached successfully")
+
+    return result
+
+
+def _process_demonstration_request(user_input: str, intent: str, cache: VideoCache) -> Dict:
+    """
+    Process demonstration/showcase queries (NEW pipeline).
+
+    Finds videos showing examples of skills/actions and returns
+    multiple timestamp options.
+
+    Args:
+        user_input: User query string
+        intent: 'demonstration' or 'showcase'
+        cache: VideoCache instance
+
+    Returns:
+        Result dictionary with multiple timestamp options
+
+    Raises:
+        QueryParseError, VideoNotFoundError
+    """
+    logger.info(f"Processing as {intent} query")
+
+    # 1. Parse query with demonstration context
+    parser = QueryParser()
+    query_data = parser.parse(user_input)
+    query_data['intent'] = intent  # Add intent to query_data
+    logger.info(f"Parsed query: action='{query_data['action']}', object='{query_data['object']}'")
+
+    # 2. Find videos (captions optional for demonstration)
+    finder = VideoFinder()
+    videos = finder.find_videos(query_data['search_queries'], intent=intent)
+    logger.info(f"Found {len(videos)} videos")
+
+    if not videos:
+        raise VideoNotFoundError("No videos found matching the query")
+
+    # 3. Analyze first video (try demonstration strategy)
+    analyzer = TimestampAnalyzer()
+    video = videos[0]
+    logger.info(f"Analyzing video: {video['title'][:50]}")
+
+    try:
+        analysis = analyzer.analyze(video['id'], query_data)
+        logger.info(f"Analysis complete: timestamp={analysis['timestamp']}, confidence={analysis['confidence']}")
+
+        # Check if analysis returned multiple timestamps
+        if 'alternative_timestamps' in analysis and analysis['alternative_timestamps']:
+            # Build result with multiple options
+            urls = []
+            primary_ts = analysis.get('timestamp', 0)
+            urls.append({
+                'label': 'Best moment',
+                'url': f"https://youtube.com/watch?v={video['id']}&t={primary_ts}",
+                'timestamp': primary_ts
+            })
+
+            for i, ts in enumerate(analysis['alternative_timestamps'][:3], 1):
+                if ts != primary_ts:
+                    urls.append({
+                        'label': f'Example {i}',
+                        'url': f"https://youtube.com/watch?v={video['id']}&t={ts}",
+                        'timestamp': ts
+                    })
+
+            result = {
+                'video_url': urls[0]['url'],  # Primary URL
+                'video_id': video['id'],
+                'timestamp': primary_ts,
+                'alternative_timestamps': analysis.get('alternative_timestamps', []),
+                'urls': urls,
+                'confidence': analysis['confidence'],
+                'title': video['title'],
+                'channel': video['channel_name'],
+                'intent': intent,
+                'cached': False
+            }
+        else:
+            # Single timestamp result
+            result = {
+                'video_url': f"https://youtube.com/watch?v={video['id']}&t={analysis['timestamp']}",
+                'video_id': video['id'],
+                'timestamp': analysis['timestamp'],
+                'confidence': analysis['confidence'],
+                'title': video['title'],
+                'channel': video['channel_name'],
+                'intent': intent,
+                'cached': False
+            }
+
+    except (TranscriptUnavailableError, LowConfidenceError) as e:
+        # Fallback: return video at t=0 for demonstration queries
+        logger.warning(f"Timestamp analysis failed: {e}, returning video at t=0")
+        result = {
+            'video_url': f"https://youtube.com/watch?v={video['id']}&t=0",
+            'video_id': video['id'],
+            'timestamp': 0,
+            'confidence': 0.5,
+            'title': video['title'],
+            'channel': video['channel_name'],
+            'intent': intent,
+            'cached': False,
+            'note': 'Video starts with content - timestamp analysis unavailable'
+        }
+
+    # 4. Cache the result
+    cache.cache_result(user_input, query_data, result)
+    logger.info("Result cached successfully")
+
+    return result
 
 
 if __name__ == "__main__":

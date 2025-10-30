@@ -65,7 +65,7 @@ class VideoFinder:
         self.max_results = MAX_VIDEOS_PER_SEARCH
         logger.info("VideoFinder initialized with YouTube Data API v3")
 
-    def find_videos(self, search_queries: List[str], max_results: int = None) -> List[Dict]:
+    def find_videos(self, search_queries: List[str], max_results: int = None, intent: str = 'instructional') -> List[Dict]:
         """
         Find videos matching search queries.
 
@@ -74,6 +74,8 @@ class VideoFinder:
         Args:
             search_queries: List of search query strings
             max_results: Maximum videos to return (uses config default if None)
+            intent: Query intent type - 'instructional' (requires captions),
+                    'demonstration' or 'showcase' (captions optional)
 
         Returns:
             List of video metadata dicts with required fields:
@@ -100,11 +102,11 @@ class VideoFinder:
         query = search_queries[0]
         max_results = max_results or self.max_results
 
-        logger.info(f"Searching for videos: '{query}' (max {max_results} results)")
+        logger.info(f"Searching for videos: '{query}' (max {max_results} results, intent: {intent})")
 
         try:
             # Search for video IDs
-            video_ids = self._search_youtube(query, max_results)
+            video_ids = self._search_youtube(query, max_results, intent)
 
             if not video_ids:
                 raise VideoNotFoundError(f"No videos found for query: {query}")
@@ -112,7 +114,7 @@ class VideoFinder:
             # Get detailed video information
             videos = self._get_video_details(video_ids)
 
-            logger.info(f"Found {len(videos)} videos with captions")
+            logger.info(f"Found {len(videos)} videos")
             return videos
 
         except HttpError as e:
@@ -123,27 +125,37 @@ class VideoFinder:
                 logger.error(f"YouTube API error: {e}")
                 raise
 
-    def _search_youtube(self, query: str, max_results: int) -> List[str]:
+    def _search_youtube(self, query: str, max_results: int, intent: str = 'instructional') -> List[str]:
         """
         Search YouTube for video IDs.
 
         Args:
             query: Search query string
             max_results: Maximum number of results
+            intent: Query intent - determines if captions are required
 
         Returns:
             List of video IDs
         """
         try:
-            search_response = self.youtube.search().list(
-                q=query,
-                part='id,snippet',
-                type='video',
-                maxResults=max_results,
-                videoCaption='closedCaption',  # Must have captions
-                relevanceLanguage='en',
-                safeSearch='strict'
-            ).execute()
+            # Build search parameters based on intent
+            search_params = {
+                'q': query,
+                'part': 'id,snippet',
+                'type': 'video',
+                'maxResults': max_results,
+                'relevanceLanguage': 'en',
+                'safeSearch': 'strict'
+            }
+
+            # Only require captions for instructional queries
+            if intent == 'instructional':
+                search_params['videoCaption'] = 'closedCaption'
+                logger.debug("Requiring captions for instructional query")
+            else:
+                logger.debug(f"Captions optional for {intent} query")
+
+            search_response = self.youtube.search().list(**search_params).execute()
 
             video_ids = []
             for item in search_response.get('items', []):

@@ -40,16 +40,48 @@ def search(
     try:
         result = process_request(query)
 
-        typer.secho("\n✓ Found it!", fg=typer.colors.GREEN, bold=True)
-        typer.echo(f"\nVideo: {result['title']}")
-        typer.echo(f"Channel: {result['channel']}")
-        typer.echo(f"Timestamp: {result['timestamp']}s")
-        typer.echo(f"Confidence: {result['confidence']:.2f}")
-        if result['cached']:
-            typer.secho("(cached result)", fg=typer.colors.BLUE)
+        # Check if this is a demonstration result with multiple options
+        intent = result.get('intent', 'instructional')
+        has_alternatives = 'urls' in result and len(result['urls']) > 1
 
-        typer.echo(f"\n{result['video_url']}")
-        typer.echo("\n↑ Click to jump directly to the instruction")
+        if intent in ['demonstration', 'showcase'] and has_alternatives:
+            # Demonstration result with multiple timestamp options
+            typer.secho("\n✓ Found demonstration video!", fg=typer.colors.GREEN, bold=True)
+            typer.echo(f"\nVideo: {result['title']}")
+            typer.echo(f"Channel: {result['channel']}")
+            typer.echo(f"Confidence: {result['confidence']:.2f}")
+            if result['cached']:
+                typer.secho("(cached result)", fg=typer.colors.BLUE)
+
+            typer.echo("\n📍 Key moments:")
+            for url_info in result['urls']:
+                minutes = url_info['timestamp'] // 60
+                seconds = url_info['timestamp'] % 60
+                time_str = f"{minutes}:{seconds:02d}" if minutes > 0 else f"{seconds}s"
+                typer.echo(f"  {url_info['label']:20s} {time_str:>8s}")
+                typer.echo(f"    {url_info['url']}")
+
+            if result.get('note'):
+                typer.echo(f"\nNote: {result['note']}")
+        else:
+            # Instructional result with single timestamp
+            typer.secho("\n✓ Found it!", fg=typer.colors.GREEN, bold=True)
+            typer.echo(f"\nVideo: {result['title']}")
+            typer.echo(f"Channel: {result['channel']}")
+            typer.echo(f"Timestamp: {result['timestamp']}s")
+            typer.echo(f"Confidence: {result['confidence']:.2f}")
+            if result['cached']:
+                typer.secho("(cached result)", fg=typer.colors.BLUE)
+
+            typer.echo(f"\n{result['video_url']}")
+
+            if intent in ['demonstration', 'showcase']:
+                typer.echo("\n↑ Click to jump to the example")
+            else:
+                typer.echo("\n↑ Click to jump directly to the instruction")
+
+            if result.get('note'):
+                typer.echo(f"\nNote: {result['note']}")
 
     except QueryParseError as e:
         typer.secho(f"\n✗ Can't understand your query: {e}", fg=typer.colors.RED, err=True)
